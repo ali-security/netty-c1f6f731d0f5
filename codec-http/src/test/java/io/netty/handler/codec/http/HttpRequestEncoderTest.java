@@ -19,8 +19,10 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.DecoderResult;
+import io.netty.util.AsciiString;
 import io.netty.util.CharsetUtil;
 import io.netty.util.IllegalReferenceCountException;
+import io.netty.util.ReferenceCountUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
@@ -34,6 +36,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -224,6 +227,114 @@ public class HttpRequestEncoderTest {
         assertTrue(channel.writeOutbound(new DefaultHttpContent(Unpooled.copiedBuffer("test", CharsetUtil.US_ASCII))));
         assertTrue(channel.writeOutbound(LastHttpContent.EMPTY_LAST_CONTENT));
         assertTrue(channel.finishAndReleaseAll());
+    }
+
+    /**
+     * A request URI changed via {@link HttpRequest#setUri(String)} must not be able to smuggle additional
+     * requests into the encoded output.
+     */
+    @Test
+    public void testSetUriMustNotSmuggleRequests() {
+        final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/safe");
+        final String smuggled = "/safe HTTP/1.1\r\n"
+                + "Host: localhost\r\n"
+                + "\r\n"
+                + "POST /internal HTTP/1.1\r\n"
+                + "Host: localhost\r\n"
+                + "Content-Length: 4\r\n"
+                + "\r\n"
+                + "data"
+                + "GET /tail";
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                request.setUri(smuggled);
+            }
+        });
+        assertEquals("/safe", request.uri());
+
+        EmbeddedChannel encoder = new EmbeddedChannel(new HttpRequestEncoder());
+        assertTrue(encoder.writeOutbound(request));
+        EmbeddedChannel decoder = new EmbeddedChannel(new HttpRequestDecoder());
+        for (;;) {
+            ByteBuf buf = encoder.readOutbound();
+            if (buf == null) {
+                break;
+            }
+            decoder.writeInbound(buf);
+        }
+
+        int requests = 0;
+        for (;;) {
+            Object msg = decoder.readInbound();
+            if (msg == null) {
+                break;
+            }
+            if (msg instanceof HttpRequest) {
+                requests++;
+                assertEquals("/safe", ((HttpRequest) msg).uri());
+            }
+            ReferenceCountUtil.release(msg);
+        }
+        assertEquals(1, requests);
+        encoder.finishAndReleaseAll();
+        decoder.finishAndReleaseAll();
+    }
+
+    /**
+     * A request can not be constructed with a URI that smuggles additional requests into the encoded output.
+     */
+    @Test
+    public void testConstructorMustNotSmuggleRequests() {
+        final String smuggled = "/ HTTP/1.1\r\nHost: localhost\r\n\r\nGET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, smuggled);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, smuggled);
+            }
+        });
+    }
+
+    /**
+     * A request method changed via {@link HttpRequest#setMethod(HttpMethod)} to a custom {@link HttpMethod} subclass
+     * must not be able to smuggle additional requests into the encoded output.
+     */
+    @Test
+    public void testSetMethodMustNotSmuggleRequests() {
+        final HttpRequest request = new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
+        assertThrows(IllegalArgumentException.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                request.setMethod(new HttpMethod("GET") {
+                    @Override
+                    public AsciiString asciiName() {
+                        return new AsciiString("GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\nGET");
+                    }
+                });
+            }
+        });
+        // The rejected method must not be stored, so the encoded request line stays intact.
+        assertSame(HttpMethod.GET, request.method());
+
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestEncoder());
+        assertTrue(channel.writeOutbound(request));
+        StringBuilder encoded = new StringBuilder();
+        for (;;) {
+            ByteBuf buf = channel.readOutbound();
+            if (buf == null) {
+                break;
+            }
+            encoded.append(buf.toString(CharsetUtil.US_ASCII));
+            buf.release();
+        }
+        assertEquals("GET / HTTP/1.1\r\n\r\n", encoded.toString());
+        channel.finishAndReleaseAll();
     }
 
     /**
